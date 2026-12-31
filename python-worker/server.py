@@ -397,6 +397,14 @@ def serve(servicer=None, install_signal_handlers=True):
     if enable_tls or cert_path or key_path:
         if not cert_path or not key_path:
             raise ValueError("GRPC_TLS_CERT_PATH and GRPC_TLS_KEY_PATH must be set when TLS is enabled")
+        # mTLS parity with the Go coordinator (NFR-3, config.RequireMTLS):
+        # outside the dev profile, TLS without a client CA would silently
+        # leave the relay endpoint without client authentication — fail closed.
+        if not ca_path and os.getenv("PROFILE", "").strip().lower() != "dev":
+            raise RuntimeError(
+                "production profile requires mTLS: set GRPC_TLS_CA_PATH "
+                "(or PROFILE=dev for local development)"
+            )
         try:
             with open(key_path, "rb") as f:
                 private_key = f.read()

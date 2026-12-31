@@ -2,7 +2,6 @@ package metacore_test
 
 import (
 	"context"
-	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -138,13 +137,13 @@ func (f *fakeStore) SearchMemory(_ context.Context, vector []float32, topK int, 
 }
 
 func similarityOracle(a, b []float32) float32 {
-	var dist float64
+	// Cosine similarity on unit vectors: 1 - L2^2/2 (matches store.SearchMemory).
+	var sq float64
 	for i := range a {
 		d := float64(a[i]) - float64(b[i])
-		dist += d * d
+		sq += d * d
 	}
-	dist = math.Sqrt(dist)
-	sim := 1 - dist
+	sim := 1 - sq/2
 	if sim < 0 {
 		sim = 0
 	}
@@ -202,7 +201,7 @@ func (f *fakeStore) GetTask(_ context.Context, taskID string) (store.TaskRow, er
 	return t.row, nil
 }
 
-func (f *fakeStore) CompleteTask(_ context.Context, taskID, _ string, httpStatus int, body []byte, errMsg string, maxAttempts int) error {
+func (f *fakeStore) CompleteTask(_ context.Context, taskID, _ string, httpStatus int, body []byte, errMsg string, maxAttempts int, attempt int) error {
 	if err := f.check(); err != nil {
 		return err
 	}
@@ -210,6 +209,11 @@ func (f *fakeStore) CompleteTask(_ context.Context, taskID, _ string, httpStatus
 	defer f.mu.Unlock()
 	t, ok := f.tasks[taskID]
 	if !ok || t.row.Status != "RUNNING" {
+		return store.ErrStaleClaim
+	}
+	// Fencing token (FR-6): a report for a previous attempt of the same
+	// agent must not overwrite the live execution.
+	if attempt > 0 && t.row.Attempts != attempt {
 		return store.ErrStaleClaim
 	}
 	if errMsg == "" {

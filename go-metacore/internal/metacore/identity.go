@@ -2,6 +2,7 @@ package metacore
 
 import (
 	"context"
+	"crypto/subtle"
 	"strings"
 
 	"google.golang.org/grpc/credentials"
@@ -50,9 +51,10 @@ func peerAddr(ctx context.Context) string {
 	return ""
 }
 
-// apiKeyMatches validates the presented dev API key. When no key is
-// configured the dev profile runs explicitly unauthenticated (warned at
-// startup) — the transport already guaranteed PROFILE=dev + loopback bind.
+// apiKeyMatches validates the presented dev API key in constant time —
+// the comparison is on a shared secret (NFR-3). When no key is configured
+// the dev profile runs explicitly unauthenticated (warned at startup) — the
+// transport already guaranteed PROFILE=dev + loopback bind.
 func apiKeyMatches(ctx context.Context, expected string) bool {
 	if expected == "" {
 		return true
@@ -62,5 +64,8 @@ func apiKeyMatches(ctx context.Context, expected string) bool {
 		return false
 	}
 	vals := md.Get(agentAPIKeyMetadata)
-	return len(vals) == 1 && vals[0] == expected
+	if len(vals) != 1 {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(vals[0]), []byte(expected)) == 1
 }

@@ -66,6 +66,25 @@ def execute_task(url, method="GET", headers=None, body=None, timeout_s=0, allowe
     return outcome
 
 
+# Headers a task may never override: Host pins the HTTP layer to the validated
+# hostname (S-3), and the transport-framing headers belong to the executor
+# (CWE-113 request smuggling, Host-header spoofing / virtual-host SSRF).
+HOP_BY_HOP_AND_FRAMING_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
+
+
+def _build_host_header(safe, port, default_port):
+    """Returns (display_host, host_header) for a validated URL.
+
+    RFC 3986 / RFC 7230: an IPv6 literal in a Host header MUST be bracketed.
+    """
+    display_host = safe.hostname
+    if ":" in display_host and not display_host.startswith("["):
+        display_host = f"[{display_host}]"
+    if port == default_port:
+        return display_host, display_host
+    return display_host, f"{display_host}:{port}"
+
+
 def _execute(url, method, headers, body, timeout_s, allowed_hosts, start):
     # 1) Validation + pinning: one DNS resolution, one validation pass (S-3).
     try:
@@ -88,7 +107,7 @@ def _execute(url, method, headers, body, timeout_s, allowed_hosts, start):
     scheme = safe.scheme.lower()
     default_port = 443 if scheme == "https" else 80
     port = safe.port or default_port
-    host_header = safe.hostname if port == default_port else f"{safe.hostname}:{port}"
+    _display_host, host_header = _build_host_header(safe, port, default_port)
     request_target = safe.path or "/"
     if safe.query:
         request_target += "?" + safe.query
@@ -109,14 +128,20 @@ def _execute(url, method, headers, body, timeout_s, allowed_hosts, start):
             conn.sock.settimeout(remaining)
 
         merged = {
-            "Host": host_header,
             "User-Agent": USER_AGENT,
             "Accept-Encoding": "identity",  # keep the 4MB cap meaningful
         }
         if headers:
-            merged.update(dict(headers))
-        # Explicit Host header pins the HTTP layer to the original hostname
-        # as well: the connection address stays the validated IP.
+            merged.update(
+                {
+                    k: v
+                    for k, v in dict(headers).items()
+                    if k.strip().lower() not in HOP_BY_HOP_AND_FRAMING_HEADERS
+                }
+            )
+        # Set last and never overridable: the pinned Host header keeps the
+        # HTTP layer bound to the validated hostname.
+        merged["Host"] = host_header
         conn.request((method or "GET").upper(), request_target, body=body, headers=merged)
 
         resp = conn.getresponse()

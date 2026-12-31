@@ -151,6 +151,56 @@ class TestExecuteTask(unittest.TestCase):
         self.assertEqual(target, "/data")
 
     @patch("socket.getaddrinfo")
+    def test_task_headers_cannot_override_host(self, mock_getaddrinfo):
+        """Host-header spoofing regression: a task carrying Host (any case)
+        or framing headers must not override the pinned values."""
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0)),
+        ]
+        malicious_headers = {
+            "Host": "evil.internal.example",
+            "host": "also-evil.example",
+            "Content-Length": "999999",
+            "Transfer-Encoding": "chunked",
+            "Connection": "keep-alive",
+            "X-Legit": "kept",
+        }
+        with patch("executor.http.client.HTTPConnection", FakeConnection):
+            outcome = execute_task("http://example.com/data", headers=malicious_headers)
+        self.assertEqual(outcome.http_status, 200)
+        _method, _target, headers, _body = FakeConnection.instances[-1].requests[0]
+        self.assertEqual(headers["Host"], "example.com")
+        self.assertNotIn("Content-Length", headers)
+        self.assertNotIn("Transfer-Encoding", headers)
+        self.assertNotIn("Connection", headers)
+        self.assertEqual(headers["X-Legit"], "kept")
+
+    @patch("socket.getaddrinfo")
+    def test_host_header_is_set_last(self, mock_getaddrinfo):
+        """The pinned Host header is applied after task headers — even a
+        header named 'Host' cannot survive the merge."""
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0)),
+        ]
+        with patch("executor.http.client.HTTPConnection", FakeConnection):
+            execute_task("http://example.com/data", headers={"Host": "spoofed.example"})
+        headers = FakeConnection.instances[-1].requests[0][2]
+        self.assertEqual(headers["Host"], "example.com")
+        self.assertEqual(len(headers), 3)  # exactly one Host header, no duplicates
+
+    def test_ipv6_literal_host_header_is_bracketed(self):
+        """An IPv6 literal target produces a valid bracketed Host header."""
+        import executor as executor_mod
+
+        safe = executor_mod.safe_parse_url(
+            "http://[2606:4700::6810:85e5]/x", block_private_ips=True, pin_resolved_ips=True
+        )
+        _display, host_header = executor_mod._build_host_header(safe, 80, 80)
+        self.assertEqual(host_header, "[2606:4700::6810:85e5]")
+        _display, host_header = executor_mod._build_host_header(safe, 8080, 80)
+        self.assertEqual(host_header, "[2606:4700::6810:85e5]:8080")
+
+    @patch("socket.getaddrinfo")
     def test_request_method_body_and_path_pass_through(self, mock_getaddrinfo):
         outcome, conn = self._execute(
             "http://example.com/a/b?x=1",

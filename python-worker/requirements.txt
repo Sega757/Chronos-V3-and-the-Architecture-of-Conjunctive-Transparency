@@ -5,7 +5,6 @@
 # (NFR-26 job `vuln`, NFR-7).
 grpcio==1.86.1
 grpcio-tools==1.86.1
-httpx==0.28.1
 structlog==26.1.0
 
 # --- test-only dependencies (not shipped in the runtime image) ----------------

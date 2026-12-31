@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 import structlog
 
@@ -118,6 +119,11 @@ class Worker:
         self._counters_lock = threading.Lock()
         self._health = None
         self._pool = ThreadPoolExecutor(max_workers=cfg.concurrency, thread_name_prefix="executor")
+        # Backpressure: at most `concurrency` claimed-but-unreported tasks per
+        # worker. Without this bound a fast worker parks dozens of tasks in
+        # RUNNING that the claim reaper would later duplicate onto other
+        # workers (FR-6 correctness).
+        self._slots = threading.BoundedSemaphore(cfg.concurrency)
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -168,11 +174,21 @@ class Worker:
 
     def fetch_loop(self):
         while not self._stop.is_set():
+            # Backpressure: claim a slot BEFORE fetching so the worker never
+            # holds more in-flight tasks than the pool can execute
+            # concurrently. The slot is released when the task is empty, on
+            # fetch errors, or at the end of _execute_and_report.
+            if not self._slots.acquire(timeout=1.0):
+                continue
             try:
                 task = self.client.fetch_task(self.agent_id, wait_seconds=FETCH_WAIT_S)
                 if task.task_id:
+                    # Slot ownership transfers to the pool thread.
                     self._pool.submit(self._execute_and_report, task)
+                else:
+                    self._slots.release()
             except Exception as exc:  # noqa: BLE001 — the loop must survive
+                self._slots.release()
                 logger.warning("fetch_task failed", error=str(exc))
                 self._stop.wait(1.0)
 
@@ -192,6 +208,7 @@ class Worker:
                 body=outcome.body,
                 error=outcome.error,
                 duration_ms=outcome.duration_ms,
+                attempt=task.attempt,
             )
             with self._counters_lock:
                 if outcome.error:
@@ -215,6 +232,9 @@ class Worker:
                 )
         except Exception as exc:  # noqa: BLE001 — never let one task kill the pool thread
             logger.error("task reporting failed", task_id=task.task_id, error=str(exc))
+        finally:
+            # Return the backpressure slot claimed by fetch_loop (FR-6).
+            self._slots.release()
 
     # --- run -------------------------------------------------------------------
 
@@ -267,10 +287,15 @@ class Worker:
 
 
 def task_host(url):
-    """Host part only — URLs never enter the logs beyond the host (NFR-15)."""
+    """Host part only — URLs never enter the logs beyond the host (NFR-15).
+
+    urlparse().hostname strips userinfo (user:secret@host would otherwise
+    leak into the JSON logs) and IPv6 brackets.
+    """
     try:
-        return url.split("//", 1)[1].split("/", 1)[0]
-    except (IndexError, AttributeError):
+        host = urlparse(url).hostname
+        return host if host else "invalid"
+    except (ValueError, AttributeError):
         return "invalid"
 
 

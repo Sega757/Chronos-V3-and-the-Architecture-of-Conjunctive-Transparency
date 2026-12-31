@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import metacore_a2a_pb2 as pb2
@@ -46,8 +47,8 @@ class FakeMetaCoreClient:
             return task
         raise StopLoop
 
-    def report_task_result(self, task_id, http_status=0, body=b"", error="", duration_ms=0):
-        self.reported.append((task_id, http_status, error))
+    def report_task_result(self, task_id, http_status=0, body=b"", error="", duration_ms=0, attempt=0):
+        self.reported.append((task_id, http_status, error, attempt))
         return pb2.Ack(accepted=True)
 
 
@@ -107,6 +108,11 @@ class TestComputeStateHash(unittest.TestCase):
 
 
 class TestTaskHost(unittest.TestCase):
+    def test_never_leaks_userinfo_or_ipv6_brackets(self):
+        # NFR-15: credentials embedded in a URL must never reach the logs.
+        self.assertEqual(task_host("https://user:secret@example.com/x"), "example.com")
+        self.assertEqual(task_host("http://[2606:4700::6810]:8080/y"), "2606:4700::6810")
+
     def test_extracts_host_only(self):
         self.assertEqual(task_host("https://example.com/a/b?x=1"), "example.com")
         self.assertEqual(task_host("http://example.com"), "example.com")
@@ -155,24 +161,26 @@ class TestWorkerTaskExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             worker = make_worker(client, tmp)
             task = pb2.Task(task_id="t-1", url="http://example.com/x", method="GET")
+            worker._slots.acquire()  # slot normally claimed by fetch_loop
             with patch(
                 "worker.execute_task",
                 return_value=TaskOutcome(http_status=200, body=b"ok"),
             ):
                 worker._execute_and_report(task)
             self.assertEqual(worker._tasks_processed, 1)
-            self.assertEqual(client.reported, [("t-1", 200, "")])
+            self.assertEqual(client.reported, [("t-1", 200, "", 0)])
 
     def test_failure_increments_failed(self):
         client = FakeMetaCoreClient()
         with tempfile.TemporaryDirectory() as tmp:
             worker = make_worker(client, tmp)
             task = pb2.Task(task_id="t-2", url="http://example.com/x")
+            worker._slots.acquire()  # slot normally claimed by fetch_loop
             with patch("worker.execute_task", return_value=TaskOutcome(error="SSRF blocked")):
                 worker._execute_and_report(task)
             self.assertEqual(worker._tasks_failed, 1)
             self.assertEqual(worker._tasks_processed, 0)
-            self.assertEqual(client.reported, [("t-2", 0, "SSRF blocked")])
+            self.assertEqual(client.reported, [("t-2", 0, "SSRF blocked", 0)])
 
     def test_state_hash_changes_with_counters(self):
         before = compute_state_hash("worker-1", 0, 0)
@@ -189,6 +197,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             worker = make_worker(client, tmp)
             task = pb2.Task(task_id="t-err", url="http://example.com/x")
+            worker._slots.acquire()  # slot normally claimed by fetch_loop
             with patch("worker.execute_task", return_value=TaskOutcome(http_status=200)):
                 worker._execute_and_report(task)  # must not raise
             # The failed report does not count as a processed task.
@@ -223,6 +232,62 @@ class TestFetchLoop(unittest.TestCase):
             with patch.object(worker, "_execute_and_report", side_effect=fake_execute_and_report):
                 worker.fetch_loop()  # StopLoop on the empty queue ends the loop
             self.assertTrue(executed.is_set())
+
+    def test_fetch_loop_respects_concurrency_limit(self):
+        """Backpressure regression: the worker never claims more tasks than
+        its executor pool can run concurrently. With 3 slots and blocked
+        executions, exactly 3 fetches may happen until the tasks drain."""
+        client = FakeMetaCoreClient()
+        client.tasks = [pb2.Task(task_id=f"t-{i}", url=f"http://example.com/{i}") for i in range(20)]
+        fetches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = make_worker(client, tmp)
+            worker.cfg.concurrency = 3
+            worker._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="executor")
+            worker._slots = threading.BoundedSemaphore(3)
+            worker.agent_id = "agent-uuid"
+
+            original_fetch = client.fetch_task
+
+            def counting_fetch(agent_id, wait_seconds=10):
+                task = original_fetch(agent_id, wait_seconds)
+                if task.task_id:
+                    fetches.append(task.task_id)
+                return task
+
+            client.fetch_task = counting_fetch
+
+            release = threading.Event()
+
+            def blocking_execute(**_kwargs):
+                release.wait(10)
+                return TaskOutcome(http_status=200)
+
+            loop_thread = threading.Thread(target=worker.fetch_loop, daemon=True)
+            with patch("worker.execute_task", side_effect=blocking_execute):
+                loop_thread.start()
+                # Wait until all three slots are occupied...
+                deadline = time.monotonic() + 5
+                while len(fetches) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                # ...then verify no fourth claim happens while they block.
+                time.sleep(0.5)
+                self.assertEqual(
+                    len(fetches), 3, f"claims must be bounded by concurrency, got {len(fetches)}"
+                )
+
+                # Draining the tasks must release slots and continue claiming.
+                release.set()
+                deadline = time.monotonic() + 10
+                while len(fetches) < 20 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                worker._stop.set()
+                loop_thread.join(timeout=5)
+            worker._pool.shutdown(wait=True)
+
+        self.assertEqual(len(fetches), 20, f"every task must drain, got {len(fetches)}")
+        self.assertEqual(len(set(fetches)), 20)
 
 
 class TestHealthEndpoint(unittest.TestCase):
@@ -301,7 +366,7 @@ class TestWorkerRun(unittest.TestCase):
         deadline = time.time() + 5
         while not client.reported and time.time() < deadline:
             time.sleep(0.05)
-        self.assertEqual(client.reported, [("t-run", 200, "")])
+        self.assertEqual(client.reported, [("t-run", 200, "", 0)])
 
 
 class TestMain(unittest.TestCase):

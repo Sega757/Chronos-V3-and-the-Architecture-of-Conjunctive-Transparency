@@ -185,7 +185,10 @@ class MetaCoreClient:
             timeout=max(30.0, wait_seconds + 10),
         )
 
-    def report_task_result(self, task_id, http_status=0, body=b"", error="", duration_ms=0):
+    def report_task_result(self, task_id, http_status=0, body=b"", error="", duration_ms=0, attempt=0):
+        """Submits a task outcome. `attempt` is the fencing token received
+        with the claimed Task — echo it so MetaCore can reject stale reports
+        from a previous attempt (FR-6)."""
         return self._call(
             "ReportTaskResult",
             pb2.TaskResult(
@@ -194,6 +197,7 @@ class MetaCoreClient:
                 body=body,
                 error=error,
                 duration_ms=duration_ms,
+                attempt=attempt,
             ),
         )
 
@@ -277,6 +281,7 @@ class MetaCoreRelayServicer(pb2_grpc.MetaCoreServicer):
                 request.body,
                 request.error,
                 request.duration_ms,
+                attempt=request.attempt,
             ),
         )
 

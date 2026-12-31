@@ -51,8 +51,10 @@ type MetaCoreClient interface {
 	VerifyState(ctx context.Context, in *VerificationRequest, opts ...grpc.CallOption) (*VerificationResponse, error)
 	// SyncMemory stores one embedding + context of the calling agent into the
 	// shared swarm memory. The vector must be exactly VECTOR_DIM (768) floats,
-	// all finite, non-zero norm. Set normalize=true to request server-side
-	// L2 normalization before storing.
+	// all finite, non-zero norm. Vectors are ALWAYS L2-normalized server-side
+	// before storing (the `normalize` flag is accepted for contract
+	// compatibility and implied): similarity is cosine-based, which is only
+	// well-defined for unit vectors.
 	SyncMemory(ctx context.Context, in *MemoryPayload, opts ...grpc.CallOption) (*SyncResult, error)
 	// RegisterAgent registers (or re-registers, idempotently by designation)
 	// an agent in the swarm and returns its agent_id (UUID v4). In the
@@ -77,8 +79,9 @@ type MetaCoreClient interface {
 	// default) in the production profile.
 	EnqueueTask(ctx context.Context, in *Task, opts ...grpc.CallOption) (*TaskAck, error)
 	// SearchMemory performs a semantic KNN search over the shared swarm
-	// memory (HNSW, L2 distance): top-k (<=100) matches with similarity
-	// clamped to [0,1] as 1 - L2 distance.
+	// memory (HNSW / L2 index): top-k (<=100) matches. Both stored and query
+	// vectors are unit vectors, so similarity is cosine = 1 - L2^2/2,
+	// clamped to [0,1].
 	SearchMemory(ctx context.Context, in *MemoryQuery, opts ...grpc.CallOption) (*MemoryMatches, error)
 }
 
@@ -185,8 +188,10 @@ type MetaCoreServer interface {
 	VerifyState(context.Context, *VerificationRequest) (*VerificationResponse, error)
 	// SyncMemory stores one embedding + context of the calling agent into the
 	// shared swarm memory. The vector must be exactly VECTOR_DIM (768) floats,
-	// all finite, non-zero norm. Set normalize=true to request server-side
-	// L2 normalization before storing.
+	// all finite, non-zero norm. Vectors are ALWAYS L2-normalized server-side
+	// before storing (the `normalize` flag is accepted for contract
+	// compatibility and implied): similarity is cosine-based, which is only
+	// well-defined for unit vectors.
 	SyncMemory(context.Context, *MemoryPayload) (*SyncResult, error)
 	// RegisterAgent registers (or re-registers, idempotently by designation)
 	// an agent in the swarm and returns its agent_id (UUID v4). In the
@@ -211,8 +216,9 @@ type MetaCoreServer interface {
 	// default) in the production profile.
 	EnqueueTask(context.Context, *Task) (*TaskAck, error)
 	// SearchMemory performs a semantic KNN search over the shared swarm
-	// memory (HNSW, L2 distance): top-k (<=100) matches with similarity
-	// clamped to [0,1] as 1 - L2 distance.
+	// memory (HNSW / L2 index): top-k (<=100) matches. Both stored and query
+	// vectors are unit vectors, so similarity is cosine = 1 - L2^2/2,
+	// clamped to [0,1].
 	SearchMemory(context.Context, *MemoryQuery) (*MemoryMatches, error)
 	mustEmbedUnimplementedMetaCoreServer()
 }

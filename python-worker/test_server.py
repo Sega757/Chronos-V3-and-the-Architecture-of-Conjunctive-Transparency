@@ -99,6 +99,25 @@ class TestWorkerServer(unittest.TestCase):
         self.assertIn("requires PROFILE=dev", str(ctx.exception))
 
     @patch("os.getenv")
+    def test_serve_production_tls_requires_ca_mtls(self, mock_getenv):
+        # mTLS parity with the Go coordinator (NFR-3): TLS without a client
+        # CA must be rejected outside the dev profile.
+        mock_getenv.side_effect = lambda key, default=None: {
+            "WORKER_BIND_ADDR": "127.0.0.1:50052",
+            "GRPC_ENABLE_TLS": "true",
+            "GRPC_TLS_CERT_PATH": "/path/to/cert.pem",
+            "GRPC_TLS_KEY_PATH": "/path/to/key.pem",
+            "PROFILE": "",
+        }.get(key, default)
+
+        from server import serve
+
+        with self.assertRaises(RuntimeError) as ctx:
+            serve()
+        self.assertIn("mTLS", str(ctx.exception))
+        self.assertIn("GRPC_TLS_CA_PATH", str(ctx.exception))
+
+    @patch("os.getenv")
     def test_serve_insecure_dev_requires_loopback_bind(self, mock_getenv):
         mock_getenv.side_effect = lambda key, default=None: {
             "GRPC_ENABLE_TLS": "false",

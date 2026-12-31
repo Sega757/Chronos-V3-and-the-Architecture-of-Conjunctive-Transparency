@@ -222,8 +222,17 @@ func scanAgent(row pgx.Row) (Agent, error) {
 	if err != nil {
 		return Agent{}, err
 	}
-	a.PublicKey, _ = base64.StdEncoding.DecodeString(pubKey)
-	a.StateHash, _ = base64.StdEncoding.DecodeString(stateHash)
+	// Corrupt base64 in the registry is tampering or data damage — never
+	// silently degrade to a zero value the caller would treat as a
+	// legitimate (empty) commitment.
+	a.PublicKey, err = base64.StdEncoding.DecodeString(pubKey)
+	if err != nil {
+		return Agent{}, fmt.Errorf("corrupt public_key for agent %s: %w", a.ID, err)
+	}
+	a.StateHash, err = base64.StdEncoding.DecodeString(stateHash)
+	if err != nil {
+		return Agent{}, fmt.Errorf("corrupt state_hash for agent %s: %w", a.ID, err)
+	}
 	return a, nil
 }
 
@@ -315,9 +324,13 @@ func (s *Store) SearchMemory(ctx context.Context, vector []float32, topK int, ag
 		return nil, err
 	}
 
+	// Similarity is COSINE, derived from the L2 index: both sides are unit
+	// vectors, so L2^2 = 2(1 - cos) and cos = 1 - L2^2/2 — monotonically
+	// equivalent to the index ordering and, unlike 1 - L2, well-defined for
+	// the whole angle range instead of clamping to 0 beyond ~60 degrees.
 	query := `
 		SELECT m.id::text, m.agent_id::text,
-		       greatest(0.0, least(1.0, 1.0 - (m.embedding <-> $1::vector))) AS similarity,
+		       greatest(0.0, least(1.0, 1.0 - (power(m.embedding <-> $1::vector, 2) / 2.0))) AS similarity,
 		       m.context
 		FROM swarm_memory m`
 	args := []any{FormatVector(vector)}
@@ -443,7 +456,11 @@ func (s *Store) GetTask(ctx context.Context, taskID string) (TaskRow, error) {
 // error it requeues with exponential backoff (2^attempts seconds) until the
 // attempt budget is exhausted, then FAILED (FR-6). ErrStaleClaim means the
 // row is not RUNNING for this agent (e.g. the reaper already handled it).
-func (s *Store) CompleteTask(ctx context.Context, taskID, agentID string, httpStatus int, body []byte, errMsg string, maxAttempts int) error {
+//
+// attempt is the fencing token received with the claim: when > 0, the report
+// must match the current attempt counter — a late report from a previous
+// attempt of the same agent cannot overwrite a live execution (FR-6).
+func (s *Store) CompleteTask(ctx context.Context, taskID, agentID string, httpStatus int, body []byte, errMsg string, maxAttempts int, attempt int) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE tasks SET
 			status = CASE WHEN $3::text <> '' THEN
@@ -456,8 +473,11 @@ func (s *Store) CompleteTask(ctx context.Context, taskID, agentID string, httpSt
 			result_status = CASE WHEN $3::text = '' THEN $4 ELSE result_status END,
 			result_body = CASE WHEN $3::text = '' THEN $6 ELSE result_body END,
 			error = CASE WHEN $3::text <> '' THEN $3 ELSE error END
-		WHERE id = $1::uuid AND agent_id = $2::uuid AND status = 'RUNNING'`,
-		taskID, agentID, errMsg, httpStatus, maxAttempts, base64.StdEncoding.EncodeToString(body))
+		WHERE id = $1::uuid
+		  AND agent_id = $2::uuid
+		  AND status = 'RUNNING'
+		  AND ($7::int = 0 OR attempts = $7)`,
+		taskID, agentID, errMsg, httpStatus, maxAttempts, base64.StdEncoding.EncodeToString(body), attempt)
 	if err != nil {
 		return err
 	}

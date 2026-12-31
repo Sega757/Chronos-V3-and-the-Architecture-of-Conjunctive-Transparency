@@ -37,7 +37,7 @@ type Store interface {
 	EnqueueTask(ctx context.Context, taskURL, method string, headers map[string]string, body []byte, timeoutS int) (string, error)
 	ClaimTask(ctx context.Context, agentID string, maxAttempts int) (*store.TaskRow, error)
 	GetTask(ctx context.Context, taskID string) (store.TaskRow, error)
-	CompleteTask(ctx context.Context, taskID, agentID string, httpStatus int, body []byte, errMsg string, maxAttempts int) error
+	CompleteTask(ctx context.Context, taskID, agentID string, httpStatus int, body []byte, errMsg string, maxAttempts int, attempt int) error
 }
 
 // Service implements pb.MetaCoreServer.
@@ -207,9 +207,38 @@ func (s *Service) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest) (*pb.
 	}, nil
 }
 
+// authorizeParticipant guards read-only swarm RPCs (VerifyState,
+// SearchMemory): any authenticated participant may call them, anonymous
+// callers may not (NFR-3 defense in depth — the transport already requires
+// client certificates in production, this holds the line at the service
+// layer for every profile).
+func (s *Service) authorizeParticipant(ctx context.Context, method string) error {
+	id := identityFromContext(ctx)
+	if id.FromCert {
+		return nil
+	}
+	if !s.cfg.DevProfile() {
+		return status.Error(codes.Unauthenticated,
+			"client certificate required (mTLS is mandatory outside the dev profile)")
+	}
+	if s.cfg.AgentAPIKey == "" {
+		s.log.Warn("dev profile: unauthenticated participant call accepted",
+			"method", method, "peer", peerAddr(ctx))
+		return nil
+	}
+	if !apiKeyMatches(ctx, s.cfg.AgentAPIKey) {
+		s.auditSpoof(ctx, method, "participant", id)
+		return status.Error(codes.PermissionDenied, "invalid agent API key")
+	}
+	return nil
+}
+
 // VerifyState compares a claimed state_hash with the last commitment
 // published by that agent (FR-4).
 func (s *Service) VerifyState(ctx context.Context, req *pb.VerificationRequest) (*pb.VerificationResponse, error) {
+	if err := s.authorizeParticipant(ctx, "VerifyState"); err != nil {
+		return nil, err
+	}
 	if req.GetAgentId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "agent_id is required")
 	}
@@ -268,6 +297,11 @@ func l2Normalize(v []float32) {
 
 // SyncMemory stores one embedding of the calling agent into the swarm
 // memory (FR-3). DB failures surface as UNAVAILABLE for client retries.
+//
+// The vector is ALWAYS L2-normalized server-side (on a copy — the request
+// message is never mutated): similarity is cosine-based (see SearchMemory),
+// which is only well-defined for unit vectors. The `normalize` request flag
+// is accepted for contract compatibility and is implied for every write.
 func (s *Service) SyncMemory(ctx context.Context, req *pb.MemoryPayload) (*pb.SyncResult, error) {
 	if _, err := s.authorizeAgent(ctx, "SyncMemory", req.GetAgentId()); err != nil {
 		return nil, err
@@ -276,16 +310,15 @@ func (s *Service) SyncMemory(ctx context.Context, req *pb.MemoryPayload) (*pb.Sy
 		s.metrics.RateLimited.Inc()
 		return nil, status.Error(codes.ResourceExhausted, "SyncMemory rate limit exceeded (100 rps global)")
 	}
-	vec := req.GetVector()
-	if err := validateVector(vec, s.cfg.VectorDim); err != nil {
+	if err := validateVector(req.GetVector(), s.cfg.VectorDim); err != nil {
 		return nil, err
 	}
 	if len(req.GetContext()) > 65536 {
 		return nil, status.Error(codes.InvalidArgument, "context too large (max 64 KiB)")
 	}
-	if req.GetNormalize() {
-		l2Normalize(vec)
-	}
+	vec := make([]float32, len(req.GetVector()))
+	copy(vec, req.GetVector())
+	l2Normalize(vec)
 	memoryID, err := s.store.InsertMemory(ctx, req.GetAgentId(), vec, req.GetContext())
 	if err != nil {
 		s.log.Error("SyncMemory: store failure", "err", err)
@@ -302,6 +335,9 @@ func (s *Service) SyncMemory(ctx context.Context, req *pb.MemoryPayload) (*pb.Sy
 // vector is L2-normalized server-side so similarity has a deterministic
 // scale regardless of the caller's input magnitude.
 func (s *Service) SearchMemory(ctx context.Context, req *pb.MemoryQuery) (*pb.MemoryMatches, error) {
+	if err := s.authorizeParticipant(ctx, "SearchMemory"); err != nil {
+		return nil, err
+	}
 	if err := validateVector(req.GetVector(), s.cfg.VectorDim); err != nil {
 		return nil, err
 	}
@@ -357,6 +393,12 @@ func validateTaskURL(raw string) error {
 	}
 	if u.Host == "" {
 		return status.Error(codes.InvalidArgument, "url host is required")
+	}
+	// Embedded userinfo (user:secret@host) is rejected up front: it never
+	// reaches the worker, and it can never leak into logs or error messages
+	// (CWE-598, NFR-15 — the URL itself is never echoed, only the host).
+	if u.User != nil {
+		return status.Error(codes.InvalidArgument, "url must not contain embedded userinfo credentials")
 	}
 	return nil
 }
@@ -430,6 +472,7 @@ func (s *Service) FetchTask(ctx context.Context, req *pb.TaskRequest) (*pb.Task,
 				Headers:  t.Headers,
 				Body:     t.Body,
 				TimeoutS: int32(t.TimeoutS),
+				Attempt:  int32(t.Attempts), // fencing token for ReportTaskResult
 			}, nil
 		}
 		if !errors.Is(err, store.ErrNoTask) {
@@ -479,7 +522,8 @@ func (s *Service) ReportTaskResult(ctx context.Context, req *pb.TaskResult) (*pb
 	}
 
 	err = s.store.CompleteTask(ctx, req.GetTaskId(), task.AgentID,
-		int(req.GetHttpStatus()), req.GetBody(), req.GetError(), s.cfg.TaskMaxAttempts)
+		int(req.GetHttpStatus()), req.GetBody(), req.GetError(), s.cfg.TaskMaxAttempts,
+		int(req.GetAttempt()))
 	if errors.Is(err, store.ErrStaleClaim) {
 		return nil, status.Error(codes.FailedPrecondition,
 			"task is not claimed by this agent (claim may have timed out)")

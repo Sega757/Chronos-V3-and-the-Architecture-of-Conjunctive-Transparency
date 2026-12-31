@@ -239,6 +239,16 @@ class TestRelayServicer(unittest.TestCase):
             ],
         )
 
+    def test_relay_forwards_fencing_token(self):
+        client = RecordingClient()
+        relay = MetaCoreRelayServicer(client)
+        ctx = FakeContext()
+        relay.ReportTaskResult(pb2.TaskResult(task_id="t-9", http_status=200, duration_ms=7, attempt=3), ctx)
+        name, args, kwargs = client.calls[-1]
+        self.assertEqual(name, "report_task_result")
+        self.assertEqual(kwargs.get("attempt"), 3)
+        self.assertEqual(args[0], "t-9")
+
     def test_relay_propagates_errors(self):
         client = RecordingClient(fail_with=rpc_error(grpc.StatusCode.UNAVAILABLE, "down"))
         relay = MetaCoreRelayServicer(client)
