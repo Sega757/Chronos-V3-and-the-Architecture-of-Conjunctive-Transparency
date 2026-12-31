@@ -1,0 +1,15 @@
+# Chronos V3 — python-worker runtime and test dependencies (NFR-24).
+# Versions are pinned for reproducible builds; upgrade deliberately via a PR
+# with `pip-audit` evidence. Hashes are intentionally not embedded here:
+# the CI pipeline resolves and audits the dependency tree on every run
+# (NFR-26 job `vuln`, NFR-7).
+grpcio==1.86.1
+grpcio-tools==1.86.1
+httpx==0.28.1
+structlog==26.1.0
+
+# --- test-only dependencies (not shipped in the runtime image) ----------------
+pytest==9.0.2
+pytest-cov==7.0.0
+hypothesis==6.179.0
+psycopg[binary]==3.3.11  # integration tests against real PostgreSQL

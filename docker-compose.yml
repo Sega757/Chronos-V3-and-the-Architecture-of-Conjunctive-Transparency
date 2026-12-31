@@ -1,27 +1,87 @@
-version: '3.8'
+# Chronos V3 — Sovereign Agent Swarm (NFR-9, NFR-28).
+# TLS is always on: `make certs` generates the development PKI first.
+name: chronos-v3
+
 services:
   db:
-    image: ankane/pgvector:latest
+    # Digest-pinned pgvector image (B-5 / NFR-28): `ankane/pgvector:latest` was
+    # unmaintained and unpinned. Verify/rotate the digest consciously:
+    #   docker manifest inspect pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-metacore_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-metacore_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env — see .env.example}
       POSTGRES_DB: ${POSTGRES_DB:-sovereign_swarm}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
     ports:
       - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-metacore_user} -d ${POSTGRES_DB:-sovereign_swarm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
 
-  go-metacore:
+  metacore:
     build:
       context: ./go-metacore
+    environment:
+      DB_DSN: postgres://${POSTGRES_USER:-metacore_user}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sovereign_swarm}?sslmode=${POSTGRES_SSLMODE:-prefer}
+      METACORE_BIND_ADDR: 0.0.0.0:50051
+      HEALTH_BIND_ADDR: 0.0.0.0:9090
+      GRPC_ENABLE_TLS: "true"
+      GRPC_TLS_CERT_PATH: /etc/metacore/certs/metacore.pem
+      GRPC_TLS_KEY_PATH: /etc/metacore/certs/metacore.key
+      GRPC_TLS_CA_PATH: /etc/metacore/certs/ca.pem
+    volumes:
+      - ./certs:/etc/metacore/certs:ro
     ports:
       - "127.0.0.1:50051:50051"
     depends_on:
-      - db
-    environment:
-      - DB_DSN=postgres://${POSTGRES_USER:-metacore_user}:${POSTGRES_PASSWORD:-metacore_password}@db:5432/${POSTGRES_DB:-sovereign_swarm}?sslmode=${POSTGRES_SSLMODE:-prefer}
-      - METACORE_BIND_ADDR=0.0.0.0:50051
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
-  python-worker:
+  worker-1:
     build:
-      context: ./python-worker
+      context: .
+      dockerfile: python-worker/Dockerfile
+    image: chronos-v3-worker:latest
+    environment: &worker-env
+      WORKER_BIND_ADDR: 0.0.0.0:50052
+      HEALTH_BIND_ADDR: 0.0.0.0:9091
+      WORKER_METACORE_ADDR: metacore:50051
+      WORKER_DESIGNATION: worker-1
+      GRPC_ENABLE_TLS: "true"
+      GRPC_TLS_CERT_PATH: /etc/metacore/certs/worker-1.pem
+      GRPC_TLS_KEY_PATH: /etc/metacore/certs/worker-1.key
+      GRPC_TLS_CA_PATH: /etc/metacore/certs/ca.pem
+    volumes:
+      - ./certs:/etc/metacore/certs:ro
     depends_on:
-      - go-metacore
+      metacore:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-2:
+    # Same image as worker-1, different identity (designation + client cert).
+    image: chronos-v3-worker:latest
+    depends_on:
+      metacore:
+        condition: service_healthy
+    environment:
+      <<: *worker-env
+      WORKER_DESIGNATION: worker-2
+      GRPC_TLS_CERT_PATH: /etc/metacore/certs/worker-2.pem
+      GRPC_TLS_KEY_PATH: /etc/metacore/certs/worker-2.key
+    volumes:
+      - ./certs:/etc/metacore/certs:ro
+    depends_on:
+      metacore:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

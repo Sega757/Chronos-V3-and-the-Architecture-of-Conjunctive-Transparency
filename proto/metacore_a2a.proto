@@ -1,12 +1,79 @@
+// Chronos V3 — Architecture of Conjunctive Transparency
+// Swarm coordination contract between agents (Worker) and the coordinator (MetaCore).
+//
+// Backwards compatible with the original contract: existing RPCs
+// (VerifyState, SyncMemory) and messages are unchanged; every addition is a
+// new field number or a new message (proto3 additive evolution).
 syntax = "proto3";
+
 package metacore;
 
 option go_package = "internal/metacore/pb";
 
+// MetaCore is the coordinator of the Sovereign Agent Swarm.
+// All methods are unary. Transport security is mandatory (TLS/mTLS, NFR-2);
+// agent identity is derived from the client certificate (CN -> designation,
+// resolved to agent_id in the registry, NFR-3).
 service MetaCore {
-  rpc VerifyState (VerificationRequest) returns (VerificationResponse);
-  rpc SyncMemory (MemoryPayload) returns (SyncResult);
+  // VerifyState checks an agent's claimed state_hash against the last one
+  // recorded by MetaCore (via RegisterAgent/Heartbeat). Resolution:
+  // MATCH | MISMATCH | UNKNOWN_AGENT.
+  rpc VerifyState(VerificationRequest) returns (VerificationResponse);
+
+  // SyncMemory stores one embedding + context of the calling agent into the
+  // shared swarm memory. The vector must be exactly VECTOR_DIM (768) floats,
+  // all finite, non-zero norm. Set normalize=true to request server-side
+  // L2 normalization before storing.
+  rpc SyncMemory(MemoryPayload) returns (SyncResult);
+
+  // RegisterAgent registers (or re-registers, idempotently by designation)
+  // an agent in the swarm and returns its agent_id (UUID v4). In the
+  // production profile the caller's certificate CN must equal the requested
+  // designation.
+  rpc RegisterAgent(AgentRegistration) returns (AgentID);
+
+  // Heartbeat confirms liveness and publishes the current state_hash.
+  // Silence for 3x HEARTBEAT_INTERVAL_S marks the agent SUSPECTED,
+  // 10x marks it INACTIVE (status machine owned by MetaCore).
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // FetchTask long-polls the task queue: returns one claimed task, or an
+  // empty Task (task_id == "") when wait_seconds elapses without work.
+  // The claim is atomic (FOR UPDATE SKIP LOCKED) and safe for
+  // concurrent workers.
+  rpc FetchTask(TaskRequest) returns (Task);
+
+  // ReportTaskResult submits the outcome of a task execution. An error
+  // result requeues the task with exponential backoff until the retry
+  // budget (max 3 attempts) is exhausted, then marks it FAILED.
+  rpc ReportTaskResult(TaskResult) returns (Ack);
+
+  // EnqueueTask adds a task to the queue. Operator-facing RPC (CLI and
+  // tests): authorized only for the operator identity (CN=metacore-ops by
+  // default) in the production profile.
+  rpc EnqueueTask(Task) returns (TaskAck);
+
+  // SearchMemory performs a semantic KNN search over the shared swarm
+  // memory (HNSW, L2 distance): top-k (<=100) matches with similarity
+  // clamped to [0,1] as 1 - L2 distance.
+  rpc SearchMemory(MemoryQuery) returns (MemoryMatches);
 }
+
+// ---------------------------------------------------------------------------
+// Status reporting (uniform error handling, FR-2)
+// ---------------------------------------------------------------------------
+
+// ResponseStatus is embedded in response messages for uniform handling of
+// application-level outcomes. gRPC status codes remain the primary error
+// channel; status carries the application detail.
+message ResponseStatus {
+  string code = 1; // "OK" or an error code, e.g. "RATE_LIMITED", "INVALID_VECTOR"
+  string message = 2; // human-readable detail, empty when code == "OK"
+}
+
+// ---------------------------------------------------------------------------
+// State verification (unchanged from the original contract)
+// ---------------------------------------------------------------------------
 
 message VerificationRequest {
   string agent_id = 1;
@@ -15,15 +82,105 @@ message VerificationRequest {
 
 message VerificationResponse {
   bool valid = 1;
-  string resolution = 2;
+  string resolution = 2; // MATCH | MISMATCH | UNKNOWN_AGENT
 }
+
+// ---------------------------------------------------------------------------
+// Shared memory
+// ---------------------------------------------------------------------------
 
 message MemoryPayload {
   string agent_id = 1;
-  repeated float vector = 2;
+  repeated float vector = 2; // exactly VECTOR_DIM (768) floats, finite, norm > 0
   string context = 3;
+  bool normalize = 4; // request server-side L2 normalization before storing
 }
 
 message SyncResult {
   bool success = 1;
+  string memory_id = 2; // UUID of the stored memory row
+  ResponseStatus status = 3;
+}
+
+message MemoryQuery {
+  repeated float vector = 1; // exactly VECTOR_DIM (768) floats
+  int32 top_k = 2; // 1..100, default 10
+  string agent_filter = 3; // optional: restrict the search to one agent_id
+}
+
+message MemoryMatch {
+  string memory_id = 1;
+  string agent_id = 2;
+  float similarity = 3; // clamp(1 - L2 distance, 0, 1)
+  string context = 4;
+}
+
+message MemoryMatches {
+  repeated MemoryMatch matches = 1;
+  ResponseStatus status = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Agent lifecycle
+// ---------------------------------------------------------------------------
+
+message AgentRegistration {
+  string designation = 1; // stable human-readable identity; must equal the client cert CN in production
+  string role = 2; // free-form, e.g. "http-executor"
+  bytes public_key = 3; // optional public key material (stored base64-encoded)
+}
+
+message AgentID {
+  string agent_id = 1; // UUID v4 issued by MetaCore
+  string status = 2; // ACTIVE | SUSPECTED | INACTIVE
+  ResponseStatus status_detail = 3;
+}
+
+message HeartbeatRequest {
+  string agent_id = 1;
+  bytes state_hash = 2; // opaque state commitment published by the agent
+  bytes metrics = 3; // optional, e.g. JSON payload with counters
+}
+
+message HeartbeatResponse {
+  bool ok = 1;
+  string instruction = 2; // "" | "RESYNC" | "THROTTLE"
+  ResponseStatus status = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Task queue
+// ---------------------------------------------------------------------------
+
+message TaskRequest {
+  string agent_id = 1;
+  int32 wait_seconds = 2; // long-poll window, capped at 60 on the server
+}
+
+message Task {
+  string task_id = 1; // "" in FetchTask response == no task available
+  string url = 2; // outbound target; validated by the worker's SSRF filter
+  string method = 3; // GET | POST | PUT | PATCH | DELETE | HEAD
+  map<string, string> headers = 4;
+  bytes body = 5;
+  int32 timeout_s = 6; // per-task total timeout, 1..60, default 30
+}
+
+message TaskResult {
+  string task_id = 1;
+  int32 http_status = 2; // 0 when the execution failed before a response
+  bytes body = 3; // truncated to the 4MB transport limit
+  string error = 4; // empty on success; any non-empty value counts as a failed attempt
+  int64 duration_ms = 5;
+}
+
+message Ack {
+  bool accepted = 1;
+  ResponseStatus status = 2;
+}
+
+message TaskAck {
+  bool accepted = 1;
+  string task_id = 2; // UUID of the queued task, usable for result polling
+  ResponseStatus status = 3;
 }

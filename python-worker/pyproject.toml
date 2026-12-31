@@ -1,0 +1,31 @@
+# python-worker — deterministic lint and test configuration.
+# The rule set is explicit so CI behavior never depends on ambient ruff
+# defaults or host-level configuration.
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+# Generated gRPC stubs are produced artifacts (regenerated via `make proto`).
+extend-exclude = ["metacore_a2a_pb2.py", "metacore_a2a_pb2_grpc.py"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import order
+    "B",   # bugbear
+    "UP",  # pyupgrade
+    "C4",  # comprehensions
+]
+
+[tool.ruff.lint.per-file-ignores]
+# server.py is the audit-hardened SSRF validator (84% test coverage, 24
+# regression tests): its structure, control flow, exception-chaining style
+# and explanatory long-form comments are preserved from the audited
+# baseline (NFR-1).
+"server.py" = ["E501", "SIM", "LOG015", "BLE001", "B904", "C401"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+addopts = "-q"

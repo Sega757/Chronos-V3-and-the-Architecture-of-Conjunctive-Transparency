@@ -1,15 +1,16 @@
-import unittest
-import socket
-from unittest.mock import patch, MagicMock
 import ipaddress
+import socket
+import unittest
+from unittest.mock import MagicMock, patch
+
 from server import (
-    create_server,
-    MAX_MESSAGE_LENGTH,
     MAX_CONCURRENT_STREAMS,
-    safe_parse_url,
-    is_private_ip,
-    _is_restricted_ip_obj,
+    MAX_MESSAGE_LENGTH,
     WorkerServicer,
+    _is_restricted_ip_obj,
+    create_server,
+    is_private_ip,
+    safe_parse_url,
 )
 
 
@@ -25,57 +26,115 @@ class TestWorkerServer(unittest.TestCase):
         self.assertIsNotNone(server)
 
     def test_serve_raises_runtime_error_on_bind_failure(self):
+        # Secure-by-default (S-1): the plaintext dev opt-in is explicit.
+        env = {
+            "GRPC_ALLOW_INSECURE": "true",
+            "PROFILE": "dev",
+        }
         mock_server = MagicMock()
         mock_server.add_insecure_port.return_value = 0
 
-        with patch('server.create_server', return_value=mock_server):
-            from server import serve
-            with self.assertRaises(RuntimeError) as ctx:
-                serve()
-            self.assertIn("Failed to bind gRPC server to address", str(ctx.exception))
+        with patch("server.create_server", return_value=mock_server):
+            with patch("os.getenv", side_effect=lambda key, default=None: env.get(key, default)):
+                from server import serve
 
-    @patch('os.getenv')
+                with self.assertRaises(RuntimeError) as ctx:
+                    serve()
+                self.assertIn("Failed to bind gRPC server to address", str(ctx.exception))
+
+    @patch("os.getenv")
     def test_serve_missing_tls_cert_and_key_raises_value_error(self, mock_getenv):
         mock_getenv.side_effect = lambda key, default=None: {
-            'GRPC_ENABLE_TLS': 'true',
-            'GRPC_TLS_CERT_PATH': None,
-            'GRPC_TLS_KEY_PATH': None,
+            "GRPC_ENABLE_TLS": "true",
+            "GRPC_TLS_CERT_PATH": None,
+            "GRPC_TLS_KEY_PATH": None,
         }.get(key, default)
 
         from server import serve
+
         with self.assertRaises(ValueError) as ctx:
             serve()
         self.assertIn("GRPC_TLS_CERT_PATH and GRPC_TLS_KEY_PATH must be set", str(ctx.exception))
 
-    @patch('os.getenv')
+    @patch("os.getenv")
     def test_serve_disallowed_insecure_mode_raises_runtime_error(self, mock_getenv):
         mock_getenv.side_effect = lambda key, default=None: {
-            'GRPC_ENABLE_TLS': 'false',
-            'GRPC_ALLOW_INSECURE': 'false',
+            "GRPC_ENABLE_TLS": "false",
+            "GRPC_ALLOW_INSECURE": "false",
         }.get(key, default)
 
         from server import serve
+
         with self.assertRaises(RuntimeError) as ctx:
             serve()
         self.assertIn("Insecure gRPC connections are disabled", str(ctx.exception))
 
-    @patch('builtins.open', new_callable=unittest.mock.mock_open, read_data=b'fake_cert_data')
-    @patch('grpc.ssl_server_credentials')
-    @patch('os.getenv')
+    @patch("os.getenv")
+    def test_serve_insecure_disabled_by_default_without_explicit_optin(self, mock_getenv):
+        # S-1 regression: GRPC_ALLOW_INSECURE previously defaulted to `true`.
+        # Now an unset value is a refusal — even in the dev profile.
+        mock_getenv.side_effect = lambda key, default=None: {
+            "GRPC_ENABLE_TLS": "false",
+            "PROFILE": "dev",
+        }.get(key, default)
+
+        from server import serve
+
+        with self.assertRaises(RuntimeError) as ctx:
+            serve()
+        self.assertIn("Insecure gRPC connections are disabled", str(ctx.exception))
+
+    @patch("os.getenv")
+    def test_serve_insecure_requires_dev_profile(self, mock_getenv):
+        mock_getenv.side_effect = lambda key, default=None: {
+            "GRPC_ENABLE_TLS": "false",
+            "GRPC_ALLOW_INSECURE": "true",
+            "PROFILE": "",
+        }.get(key, default)
+
+        from server import serve
+
+        with self.assertRaises(RuntimeError) as ctx:
+            serve()
+        self.assertIn("requires PROFILE=dev", str(ctx.exception))
+
+    @patch("os.getenv")
+    def test_serve_insecure_dev_requires_loopback_bind(self, mock_getenv):
+        mock_getenv.side_effect = lambda key, default=None: {
+            "GRPC_ENABLE_TLS": "false",
+            "GRPC_ALLOW_INSECURE": "true",
+            "PROFILE": "dev",
+            "WORKER_BIND_ADDR": "0.0.0.0:50052",
+        }.get(key, default)
+
+        from server import serve
+
+        with self.assertRaises(RuntimeError) as ctx:
+            serve()
+        self.assertIn("loopback", str(ctx.exception))
+
+    @patch(
+        "builtins.open",
+        new_callable=unittest.mock.mock_open,
+        read_data=b"fake_cert_data",
+    )
+    @patch("grpc.ssl_server_credentials")
+    @patch("os.getenv")
     def test_serve_secure_port_tls_configuration(self, mock_getenv, mock_ssl_creds, mock_file):
         mock_getenv.side_effect = lambda key, default=None: {
-            'WORKER_BIND_ADDR': '127.0.0.1:50052',
-            'GRPC_ENABLE_TLS': 'true',
-            'GRPC_TLS_CERT_PATH': '/path/to/cert.pem',
-            'GRPC_TLS_KEY_PATH': '/path/to/key.pem',
-            'GRPC_TLS_CA_PATH': '/path/to/ca.pem',
+            "WORKER_BIND_ADDR": "127.0.0.1:50052",
+            "GRPC_ENABLE_TLS": "true",
+            "GRPC_TLS_CERT_PATH": "/path/to/cert.pem",
+            "GRPC_TLS_KEY_PATH": "/path/to/key.pem",
+            "GRPC_TLS_CA_PATH": "/path/to/ca.pem",
         }.get(key, default)
 
         mock_server = MagicMock()
         mock_server.add_secure_port.return_value = 50052
 
-        with patch('server.create_server', return_value=mock_server):
+        with patch("server.create_server", return_value=mock_server):
             from server import serve
+
             mock_server.wait_for_termination.side_effect = KeyboardInterrupt
             try:
                 serve()
@@ -92,7 +151,11 @@ class TestSafeParseUrl(unittest.TestCase):
         self.assertEqual(parsed.hostname, "example.com")
 
     def test_unsupported_schemes(self):
-        for invalid_url in ["file:///etc/passwd", "gopher://evil.com", "ftp://example.com"]:
+        for invalid_url in [
+            "file:///etc/passwd",
+            "gopher://evil.com",
+            "ftp://example.com",
+        ]:
             with self.assertRaises(ValueError) as ctx:
                 safe_parse_url(invalid_url)
             self.assertIn("Unsupported URL scheme", str(ctx.exception))
@@ -172,7 +235,10 @@ class TestSafeParseUrl(unittest.TestCase):
         for url in invalid_urls:
             with self.assertRaises(ValueError) as ctx:
                 safe_parse_url(url)
-            self.assertIn("invalid control characters, unencoded whitespace, or backslashes", str(ctx.exception))
+            self.assertIn(
+                "invalid control characters, unencoded whitespace, or backslashes",
+                str(ctx.exception),
+            )
 
     def test_block_private_ips_and_localhost(self):
         private_hosts = [
@@ -225,16 +291,12 @@ class TestSafeParseUrl(unittest.TestCase):
     @patch("socket.getaddrinfo")
     def test_dns_resolution_private_ip_blocking(self, mock_getaddrinfo):
         # Case 1: Domain resolves to public IP
-        mock_getaddrinfo.return_value = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0))
-        ]
+        mock_getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0))]
         parsed = safe_parse_url("https://example.com/api", block_private_ips=True)
         self.assertEqual(parsed.hostname, "example.com")
 
         # Case 2: DNS rebinding - Domain resolves to private IP
-        mock_getaddrinfo.return_value = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))
-        ]
+        mock_getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))]
         with self.assertRaises(ValueError) as ctx:
             safe_parse_url("https://rebind.internal/api", block_private_ips=True)
         self.assertIn("Access to private or loopback host is restricted", str(ctx.exception))
@@ -281,7 +343,11 @@ class TestSafeParseUrl(unittest.TestCase):
     @patch("socket.getaddrinfo")
     def test_disallowed_host_rejection(self, mock_getaddrinfo):
         with self.assertRaises(ValueError) as ctx:
-            safe_parse_url("https://evil.com/callback", allowed_hosts=["example.com", ".example.org"], block_private_ips=True)
+            safe_parse_url(
+                "https://evil.com/callback",
+                allowed_hosts=["example.com", ".example.org"],
+                block_private_ips=True,
+            )
         self.assertIn("not in allowed host whitelist", str(ctx.exception))
         # Ensure socket.getaddrinfo was not called when allowed_hosts fails fast
         mock_getaddrinfo.assert_not_called()
@@ -289,7 +355,11 @@ class TestSafeParseUrl(unittest.TestCase):
     @patch("socket.getaddrinfo")
     def test_disallowed_host_bypasses_dns_resolution(self, mock_getaddrinfo):
         with self.assertRaises(ValueError) as ctx:
-            safe_parse_url("https://unallowed-domain.com/api", allowed_hosts=["allowed.com"], block_private_ips=True)
+            safe_parse_url(
+                "https://unallowed-domain.com/api",
+                allowed_hosts=["allowed.com"],
+                block_private_ips=True,
+            )
         self.assertIn("not in allowed host whitelist", str(ctx.exception))
         mock_getaddrinfo.assert_not_called()
 
@@ -333,7 +403,8 @@ class TestSafeParseUrl(unittest.TestCase):
         # Malformed IP representations (fail-closed)
         self.assertTrue(is_private_ip("999.999.999.999"))
 
-        # IPv6 Mapped, IPv4-Compatible, SIIT IPv4-Translated, NAT64 IPv4, 6to4, Teredo (2001:0000::/32), and IPv6 Site-Local (fec0::/10)
+        # IPv6 Mapped, IPv4-Compatible, SIIT IPv4-Translated, NAT64 IPv4, 6to4,
+        # Teredo (2001:0000::/32), and IPv6 Site-Local (fec0::/10)
         self.assertTrue(is_private_ip("::ffff:127.0.0.1"))
         self.assertTrue(is_private_ip("::ffff:10.0.0.1"))
         self.assertTrue(is_private_ip("::ffff:0:127.0.0.1"))
@@ -424,9 +495,7 @@ class TestSafeParseUrl(unittest.TestCase):
 
     @patch("socket.getaddrinfo")
     def test_worker_servicer_validate_task_endpoint(self, mock_getaddrinfo):
-        mock_getaddrinfo.return_value = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0))
-        ]
+        mock_getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0))]
         servicer = WorkerServicer(allowed_hosts=[".example.com"])
         parsed = servicer.validate_task_endpoint("https://api.example.com/task")
         self.assertEqual(parsed.hostname, "api.example.com")
@@ -435,5 +504,5 @@ class TestSafeParseUrl(unittest.TestCase):
             servicer.validate_task_endpoint("http://127.0.0.1/internal")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

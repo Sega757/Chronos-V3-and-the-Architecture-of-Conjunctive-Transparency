@@ -1,0 +1,25 @@
+# Chronos V3 — integration test profile (NFR-18).
+# Ephemeral PostgreSQL+pgvector on a dedicated port; services under test are
+# launched as subprocesses by tests/integration (better control of lifecycles).
+#
+#   docker compose -f compose.test.yml up -d
+#   TEST_DB_DSN='postgres://metacore_test:metacore_test@127.0.0.1:55433/sovereign_swarm_test?sslmode=disable' \
+#     make test-integration
+name: chronos-v3-test
+
+services:
+  db-test:
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    environment:
+      POSTGRES_USER: metacore_test
+      POSTGRES_PASSWORD: metacore_test
+      POSTGRES_DB: sovereign_swarm_test
+    ports:
+      - "127.0.0.1:55433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U metacore_test -d sovereign_swarm_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
