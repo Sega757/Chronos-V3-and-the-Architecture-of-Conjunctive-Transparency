@@ -27,6 +27,8 @@ services:
   metacore:
     build:
       context: ./go-metacore
+    # Explicit tag: the CI Trivy scan job scans chronos-v3-metacore:latest.
+    image: chronos-v3-metacore:latest
     environment:
       DB_DSN: postgres://${POSTGRES_USER:-metacore_user}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sovereign_swarm}?sslmode=${POSTGRES_SSLMODE:-prefer}
       METACORE_BIND_ADDR: 0.0.0.0:50051
@@ -68,9 +70,6 @@ services:
   worker-2:
     # Same image as worker-1, different identity (designation + client cert).
     image: chronos-v3-worker:latest
-    depends_on:
-      metacore:
-        condition: service_healthy
     environment:
       <<: *worker-env
       WORKER_DESIGNATION: worker-2

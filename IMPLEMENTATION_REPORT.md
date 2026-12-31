@@ -17,9 +17,9 @@ Worker с mTLS, property-фаззинг валидатора.
 
 | Проверка | Результат |
 |---|---|
-| Go unit-тесты (`-race`) | **69 passed**, coverage-gate ≥85% (по пакетам: 88–100%, кроме исключённых см. §5) |
-| Python unit-тесты | **80 passed + 34 подтеста**, покрытие кода **88.4%** (гейт 85%) |
-| Интеграционные (реальный PG+pgvector, mTLS) | **15 passed** |
+| Go unit-тесты (`-race`) | **74 passed**, coverage-gate ≥85% (по пакетам: 89–100%, кроме исключённых см. §5) |
+| Python unit-тесты | **87 passed + 34 подтеста**, покрытие кода **88.7%** (гейт 85%) |
+| Интеграционные (реальный PG+pgvector, mTLS) | **16 passed** |
 | Property-фаззинг SSRF (NFR-20) | **6 инвариантов**, 1000 examples локально / 10000 в CI |
 | golangci-lint v2.12.2 / ruff | 0 issues |
 | Load-smoke (NFR-21, см. §7) | heartbeat 1687 rps, p95 **4.6 мс**; search 273 rps, p95 **23 мс** (20k векторов) |
@@ -64,7 +64,7 @@ Worker с mTLS, property-фаззинг валидатора.
 | FR-4 VerifyState | ✅ | MATCH/MISMATCH/UNKNOWN_AGENT |
 | FR-5 жизненный цикл | ✅ | UPSERT сессий, SUSPECTED 3×T / INACTIVE 10×T, RESYNC-инструкция |
 | FR-6 очередь задач | ✅ | SKIP LOCKED-клейм, пиннинг IP, connect 5с/total 30с, 4МБ, retry 3×backoff 2^n, reaper таймаутов 10 мин |
-| FR-7 SearchMemory | ✅ | KNN top-k≤100, similarity=clamp(1−L2), ef_search конфигурируем |
+| FR-7 SearchMemory | ✅ | KNN top-k≤100, similarity = **косинусная** (1 − L2²/2 на единичных векторах; обе стороны нормализуются сервером), ef_search конфигурируем |
 | FR-8 GC памяти | ✅ | TTL 90 дней, батчи по 1000, метрика |
 | FR-9 metacorectl | ✅ | register/enqueue/search/verify + smoke |
 | FR-10 пул pgx | ✅ | параметры по ТЗ; фатальная ошибка при старте; миграции embed + при старте |
@@ -143,3 +143,27 @@ pytest с гейтом, интеграция против PostgreSQL 16.16+pgvec
 Docker-сборка и trivy в песочнице недоступны (нет docker) — Dockerfile'ы написаны по
 стандартам и будут впервые собраны CI-заданием build-scan; это единственная
 невыполненная в песочнице механическая проверка.
+
+
+---
+
+## 10. Раунд построчного ревью (01.01.2027) — все 10 замечаний закрыты
+
+| # | Замечание | Решение | Регрессионный тест |
+|---|---|---|---|
+| 1 | `make proto` в CI-джобе lint без protoc/плагинов | Шаг `Install protoc toolchain` с ТОЧНЫМИ версиями генерации стабов: protoc 36.0 (release-zip), protoc-gen-go v1.36.12, protoc-gen-go-grpc v1.6.2 | drift-check сам является тестом (ложных срабатываний нет — версии совпадают) |
+| 2 | compose: `${POSTGRES_PASSWORD:?}` ломает `docker compose build` в CI; дубль `depends_on` у worker-2; нет `image:` у metacore | В build-scan передан `POSTGRES_PASSWORD: ci-build-dummy`; дубль удалён; `image: chronos-v3-metacore:latest` прописан | строгая YAML-валидация merge-семантики без дублей ключей (локальная проверка) |
+| 3 | Host-spoofing в executor (заголовки задачи перетирали пиннингованный Host); IPv6-литерал ломал Host | Фильтр `host/content-length/transfer-encoding/connection` (case-insensitive) + Host выставляется последним; `_build_host_header` брекетит IPv6 | `test_task_headers_cannot_override_host`, `test_host_header_is_set_last`, `test_ipv6_literal_host_header_is_bracketed` |
+| 4 | Python relay без mTLS-паритета с Go (TLS без CA в проде) | Fail-closed: `PROFILE != dev` + TLS без `GRPC_TLS_CA_PATH` → RuntimeError (как в config.RequireMTLS Go) | `test_serve_production_tls_requires_ca_mtls` |
+| 5 | fetch_loop без backpressure — клейм десятков задач в RUNNING | `BoundedSemaphore(concurrency)`: acquire ДО fetch, release в finally `_execute_and_report` / при пустой выдаче / на ошибке | `test_fetch_loop_respects_concurrency_limit` (3 слота, блокирующиеся исполнения — ровно 3 клейма) |
+| 6 | ReportTaskResult без fencing — запоздалый ответ перезаписывал живую попытку | `Task.attempt`/`TaskResult.attempt` (обратно совместимо, поля 7/6), `CompleteTask ... AND ($7 = 0 OR attempts = $7)` → ErrStaleClaim; воркер и relay прокидывают токен | Go: `TestReportTaskFencingRejectsStaleAttempt`, `TestReportTaskLegacyAttemptUnfenced`; интеграция: `test_stale_attempt_report_is_fenced`; relay: `test_relay_forwards_fencing_token` |
+| 7 | Утечка userinfo в логи (валидатор не резал `u.User`; task_host резал по `//`) | `validateTaskURL` отклоняет `u.User != nil` с сообщением без эха URL; `task_host` → `urlparse().hostname` | Go: `TestValidateTaskURLUserinfoRejected`; интеграция: userinfo в `test_enqueue_validation`; Python: `test_never_leaks_userinfo_or_ipv6_brackets` |
+| 8 | `vals[0] == expected` (timing); VerifyState/Search без аутентификации | `subtle.ConstantTimeCompare`; `authorizeParticipant`: прод без сертификата → UNAUTHENTICATED, dev с ключом → проверка ключа | `TestParticipantAuthOnReadRPCs` |
+| 9 | Рассинхрон нормализации Sync vs Search; 1−L2 обнулял всё с углом > 60° | Нормализация НА ЗАПИСИ всегда (на копии, без мутации req) + на поиске; similarity = **косинус** `1 − L2²/2` (монотонно согласован с L2-индексом); формула задокументирована в proto | `TestSyncMemoryNormalizesWithoutMutatingRequest`; интеграционный normalize-тест (немасштабированный запрос к немасштабированному вектору → 1.0) |
+| 10 | httpx не используется; осиротевший sql/postgres_schema.sql; глотание base64-ошибок | httpx удалён из requirements (используется http.client); sql/ удалён; scanAgent возвращает ошибку при повреждённых данных | ревью + существующие тесты регресса |
+
+**Примечание к №9:** для уже существующих ненормализованных строк `swarm_memory` (могли появиться до этого фикса) миграция нормализации не добавлялась — система не выпущена (релиза/тега нет), прод-данных не существует; при необходимости один прогон `UPDATE swarm_memory SET embedding = embedding / sqrt(...)` закроет это до первого релиза.
+
+**Примечание к №6:** attempt=0 (легаси-клиент без токена) не фенсится — обратная совместимость контракта сохранена; штатные воркеры всегда эхируют токен.
+
+Итоги раунда: Go 74 ✓ (race), Python 87 + 34 ✓ (coverage 88.7%), интеграция 16 ✓, фаззинг 6 ✓, golangci-lint/ruff — 0 issues, compose-файлы валидны (строгий YAML-парсер, merge-семантика).

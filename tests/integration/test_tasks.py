@@ -26,7 +26,12 @@ class TestTaskQueue:
             assert exc_info.value.code() == grpc.StatusCode.PERMISSION_DENIED
 
     def test_enqueue_validation(self, metacore, operator):
-        for bad_task in ("ftp://example.com/x", "https://", "http://"):
+        for bad_task in (
+            "ftp://example.com/x",
+            "https://",
+            "http://",
+            "https://user:secret@example.com/x",  # userinfo never reaches the queue
+        ):
             with pytest.raises(grpc.RpcError) as exc_info:
                 operator.enqueue_task(bad_task)
             assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
@@ -104,6 +109,40 @@ class TestTaskQueue:
         assert len(set(all_claimed)) == len(all_claimed), "no task may be claimed twice"
         assert claimed["w1"] and claimed["w2"], \
             f"both pollers must participate in the drain: {claimed}"
+
+    def test_stale_attempt_report_is_fenced(self, metacore, operator, db):
+        """Fencing token (FR-6): a report carrying a previous attempt's
+        token must be rejected while a later attempt is live."""
+        ack = operator.enqueue_task("http://127.0.0.1:59996/fence", "GET")
+        w1 = metacore.client(metacore.certs.worker_cert, metacore.certs.worker_key)
+        with w1:
+            agent_id = w1.register_agent("worker-1").agent_id
+            first = w1.fetch_task(agent_id, wait_seconds=1)
+            assert first.task_id == ack.task_id
+            assert first.attempt == 1
+
+            # Simulate the claim reaper: requeue and let the same agent
+            # claim again — the live execution is now attempt 2.
+            db.exec(
+                "UPDATE tasks SET status = 'QUEUED', claimed_at = NULL, "
+                "next_attempt_at = NULL, agent_id = NULL WHERE id::text = %s",
+                (ack.task_id,),
+            )
+            second = w1.fetch_task(agent_id, wait_seconds=1)
+            assert second.attempt == 2
+
+            # The late report from attempt 1 must be rejected...
+            with pytest.raises(grpc.RpcError) as exc_info:
+                w1.report_task_result(first.task_id, http_status=200, attempt=1)
+            assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            # ...and the live attempt stays untouched.
+            status, attempts, _error, _agent = db.task_row(ack.task_id)
+            assert (status, attempts) == ("RUNNING", 2)
+
+            # The current attempt's report completes the task.
+            w1.report_task_result(first.task_id, http_status=200, attempt=2)
+            status, attempts, _error, _agent = db.task_row(ack.task_id)
+            assert (status, attempts) == ("DONE", 2)
 
     def test_fetch_empty_queue_long_poll(self, metacore, operator):
         """FetchTask on an empty queue returns an empty Task after the poll
