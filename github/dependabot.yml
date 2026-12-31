@@ -1,0 +1,38 @@
+# Automated dependency updates (NFR-7).
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /go-metacore
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    labels: [dependencies]
+  - package-ecosystem: pip
+    directory: /python-worker
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    labels: [dependencies]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(ci)"
+    labels: [dependencies, ci]
+  - package-ecosystem: docker
+    directory: /go-metacore
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    labels: [dependencies]
+  - package-ecosystem: docker
+    directory: /python-worker
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    labels: [dependencies]
