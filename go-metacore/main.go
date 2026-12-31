@@ -1,131 +1,150 @@
+// MetaCore — coordinator of the Chronos V3 Sovereign Agent Swarm.
+//
+// Wiring: config (secure-by-default, NFR-2) → embedded migrations (FR-10) →
+// pgx pool → MetaCore gRPC service (FR-1..FR-7) on the hardened transport →
+// health/metrics HTTP (NFR-13/14) → background reaper (FR-5/6/8) → graceful
+// shutdown with in-flight drain (NFR-12).
 package main
 
 import (
-	"crypto/tls"
-	"crypto/x509"
+	"context"
+	"errors"
+	"flag"
 	"fmt"
-	"log"
-	"net"
+	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/keepalive"
-	// pb "metacore/internal/metacore/pb"
+	"metacore/internal/background"
+	"metacore/internal/config"
+	"metacore/internal/health"
+	"metacore/internal/metacore"
+	"metacore/internal/metrics"
+	"metacore/internal/server"
+	"metacore/internal/store"
 )
 
+const shutdownBudget = 10 * time.Second // NFR-12
+
 func main() {
-	bindAddr := os.Getenv("METACORE_BIND_ADDR")
-	if bindAddr == "" {
-		bindAddr = "127.0.0.1:50051"
+	probeURL := flag.String("probe", "", "liveness probe mode: perform an HTTP GET against the URL and exit with the result (used by the container HEALTHCHECK)")
+	migrateOnly := flag.String("migrate-only", "", "apply embedded database migrations to the DSN and exit")
+	flag.Parse()
+
+	if *probeURL != "" {
+		if err := probe(*probeURL); err != nil {
+			fmt.Fprintf(os.Stderr, "probe %s: %v\n", *probeURL, err)
+			os.Exit(1)
+		}
+		return
 	}
 
-	listener, err := net.Listen("tcp", bindAddr)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	if *migrateOnly != "" {
+		if err := store.Migrate(*migrateOnly); err != nil {
+			logger.Error("migration failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("migrations applied")
+		return
+	}
+
+	cfg, err := config.Load(os.LookupEnv)
 	if err != nil {
-		log.Fatalf("failed to bind network listener: %v", err)
+		// Startup misconfiguration is fatal by design (NFR-2).
+		logger.Error("invalid configuration", "err", err)
+		os.Exit(1)
+	}
+	if cfg.DevProfile() && !cfg.TLSEnabled {
+		logger.Warn("DEV PROFILE: plaintext gRPC is explicitly enabled — never use outside local development")
 	}
 
-	server, err := newServer()
+	// Migrations are idempotent (double run is a no-op, FR-10).
+	if err := store.Migrate(cfg.DBDSN); err != nil {
+		logger.Error("database migrations failed", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.Open(ctx, cfg.DBDSN, cfg.VectorDim)
 	if err != nil {
-		log.Fatalf("failed to initialize gRPC server: %v", err)
+		logger.Error("database unavailable at startup", "err", err)
+		os.Exit(1)
 	}
-	// pb.RegisterMetaCoreServer(server, &metaCoreService{})
+	defer st.Close()
 
-	// Handle operating system signals for graceful server shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	m := metrics.New()
+	svc := metacore.New(st, cfg, logger, m)
+
+	grpcSrv, err := server.New(server.Options{
+		Config:  cfg,
+		Logger:  logger,
+		Metrics: m,
+		Service: svc,
+	})
+	if err != nil {
+		logger.Error("failed to initialize gRPC server", "err", err)
+		os.Exit(1)
+	}
+
+	healthSrv := health.New(cfg.HealthAddr, st, logger, m.Handler())
 	go func() {
-		<-sigChan
-		log.Println("Received termination signal, shutting down gRPC server gracefully...")
-		server.GracefulStop()
+		if err := healthSrv.ListenAndServe(ctx); err != nil {
+			logger.Error("health server terminated", "err", err)
+		}
 	}()
 
-	log.Printf("META-CORE ADK active and listening on %v", listener.Addr())
-	if err := server.Serve(listener); err != nil && err != grpc.ErrServerStopped {
-		log.Fatalf("gRPC server termination: %v", err)
-	}
-}
+	reaper := background.New(st, cfg, logger, m, svc.PruneLimiters)
+	go reaper.Run(ctx)
 
-// newServer initializes gRPC server with TLS/mTLS (CWE-319) and DoS mitigation options (CWE-400)
-func newServer() (*grpc.Server, error) {
-	opts := []grpc.ServerOption{
-		grpc.MaxConcurrentStreams(100),
-		grpc.MaxRecvMsgSize(4 * 1024 * 1024),
-		grpc.MaxSendMsgSize(4 * 1024 * 1024),
-		// HTTP/2 ping flood and idle connection DoS mitigation (CWE-400)
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             5 * time.Second,
-			PermitWithoutStream: true,
-		}),
-		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle: 5 * time.Minute,
-		}),
-	}
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("MetaCore active", "bind", cfg.BindAddr, "health", cfg.HealthAddr,
+			"tls", cfg.TLSEnabled || cfg.TLSCertPath != "", "profile", cfg.Profile)
+		serveErr <- server.Serve(grpcSrv, cfg.BindAddr)
+	}()
 
-	// Configure TLS/mTLS to mitigate cleartext sensitive data transmission (CWE-319)
-	enableTLS := isEnvTrue("GRPC_ENABLE_TLS")
-	certPath := os.Getenv("GRPC_TLS_CERT_PATH")
-	keyPath := os.Getenv("GRPC_TLS_KEY_PATH")
-	caPath := os.Getenv("GRPC_TLS_CA_PATH")
-
-	if enableTLS || certPath != "" || keyPath != "" {
-		if certPath == "" || keyPath == "" {
-			return nil, fmt.Errorf("GRPC_TLS_CERT_PATH and GRPC_TLS_KEY_PATH must be set when TLS is enabled")
-		}
-		creds, err := loadTLSCredentials(certPath, keyPath, caPath)
+	select {
+	case sig := <-ctx.Done():
+		logger.Info("received termination signal, draining in-flight RPC", "signal", sig)
+		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
+		defer cancel()
+		go func() {
+			<-drainCtx.Done()
+			if !errors.Is(drainCtx.Err(), context.Canceled) {
+				logger.Warn("graceful shutdown budget exceeded, forcing stop")
+				grpcSrv.Stop()
+			}
+		}()
+		grpcSrv.GracefulStop()
+		logger.Info("shutdown complete")
+	case err := <-serveErr:
 		if err != nil {
-			return nil, fmt.Errorf("failed to load TLS credentials: %w", err)
-		}
-		opts = append(opts, grpc.Creds(creds))
-	} else {
-		allowInsecure := os.Getenv("GRPC_ALLOW_INSECURE")
-		if allowInsecure == "" {
-			allowInsecure = "true"
-		}
-		if !isBoolTrue(allowInsecure) {
-			return nil, fmt.Errorf("insecure gRPC connections are disabled (GRPC_ALLOW_INSECURE=false) and TLS is not configured")
+			logger.Error("gRPC server terminated", "err", err)
+			os.Exit(1)
 		}
 	}
-
-	return grpc.NewServer(opts...), nil
 }
 
-func isEnvTrue(key string) bool {
-	return isBoolTrue(os.Getenv(key))
-}
-
-func isBoolTrue(val string) bool {
-	v := strings.ToLower(strings.TrimSpace(val))
-	return v == "true" || v == "1" || v == "yes"
-}
-
-func loadTLSCredentials(certPath, keyPath, caPath string) (credentials.TransportCredentials, error) {
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+// probe performs the container HEALTHCHECK HTTP GET (NFR-23/14).
+func probe(url string) error {
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Get(url) //nolint:noctx // short-lived probe process
 	if err != nil {
-		return nil, fmt.Errorf("failed to load server key pair: %w", err)
+		return err
 	}
-
-	config := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
-
-	if caPath != "" {
-		caCert, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read CA certificate: %w", err)
-		}
-		certPool := x509.NewCertPool()
-		if !certPool.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("failed to append CA certificate to pool")
-		}
-		config.ClientCAs = certPool
-		config.ClientAuth = tls.RequireAndVerifyClientCert
-	}
-
-	return credentials.NewTLS(config), nil
+	return nil
 }
